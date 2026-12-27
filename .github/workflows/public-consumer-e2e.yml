@@ -1,0 +1,156 @@
+name: Marketplace public consumer acceptance
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: ${{ matrix.case }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: clean
+            os: ubuntu-latest
+            files: src/clean
+            expected: '0'
+            findings: '0'
+          - case: vulnerable
+            os: ubuntu-latest
+            files: src/vulnerable
+            expected: '1'
+            findings: '3'
+          - case: offline
+            os: ubuntu-latest
+            files: src/vulnerable
+            offline: 'true'
+            expected: '1'
+            findings: '3'
+          - case: clean-windows
+            os: windows-latest
+            files: src/clean
+            expected: '0'
+            findings: '0'
+          - case: clean-macos
+            os: macos-latest
+            files: src/clean
+            expected: '0'
+            findings: '0'
+          - case: empty-default
+            os: ubuntu-latest
+            files: fixtures/empty
+            expected: '2'
+            findings: 'none'
+          - case: empty-allowed
+            os: ubuntu-latest
+            files: fixtures/empty
+            allowEmpty: 'true'
+            expected: '0'
+            findings: '0'
+          - case: single-spaced-path
+            os: ubuntu-latest
+            files: |
+              fixtures/path with spaces/safe.py
+            expected: '0'
+            findings: '0'
+          - case: multiple-paths
+            os: ubuntu-latest
+            files: |
+              fixtures/path with spaces/safe.py
+              src/clean/safe.js
+            expected: '0'
+            findings: '0'
+          - case: test-classification
+            os: ubuntu-latest
+            files: fixtures/vulnerable
+            expected: '0'
+            findings: '3'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Marketplace action
+        id: scan
+        uses: jkalala/jokalala-action@v1
+        continue-on-error: true
+        with:
+          files: ${{ matrix.files }}
+          fail-on: high
+          backend: rust
+          offline: ${{ matrix.offline || 'false' }}
+          allow-empty: ${{ matrix.allowEmpty || 'false' }}
+      - name: Verify exit code, step outcome and SARIF
+        if: always()
+        shell: bash
+        env:
+          CASE_NAME: ${{ matrix.case }}
+          EXPECTED: ${{ matrix.expected }}
+          FINDINGS: ${{ matrix.findings }}
+          ACTUAL: ${{ steps.scan.outputs.exit-code }}
+          OUTCOME: ${{ steps.scan.outcome }}
+          REPORT: ${{ steps.scan.outputs.sarif-file }}
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const {CASE_NAME, EXPECTED, FINDINGS, ACTUAL, OUTCOME, REPORT} = process.env;
+          const hasReport = Boolean(REPORT && fs.existsSync(REPORT));
+          const sarif = hasReport ? JSON.parse(fs.readFileSync(REPORT, 'utf8')) : null;
+          const results = sarif ? sarif.runs.flatMap(r => r.results || []) : [];
+          console.log(JSON.stringify({case: CASE_NAME, expected: EXPECTED, actionExit: ACTUAL, stepOutcome: OUTCOME, hasReport, version: sarif?.version, results: results.map(r => ({ruleId:r.ruleId,level:r.level,path:r.locations?.[0]?.physicalLocation?.artifactLocation?.uri}))}, null, 2));
+          if (ACTUAL !== EXPECTED || OUTCOME !== (EXPECTED === '0' ? 'success' : 'failure')) throw new Error('Unexpected action exit or step outcome');
+          if (FINDINGS === 'none') {
+            if (hasReport) throw new Error('Expected no report');
+          } else {
+            if (!hasReport || sarif.version !== '2.1.0' || !Array.isArray(sarif.runs)) throw new Error('Missing or invalid SARIF');
+            if (results.length !== Number(FINDINGS)) throw new Error('Unexpected SARIF finding count');
+            if (FINDINGS === '3') {
+              const rules = results.map(r => r.ruleId);
+              if (rules.filter(r => r === 'native.taint.sql').length !== 2 || rules.filter(r => r === 'native.taint.code').length !== 1) throw new Error('Unexpected vulnerability rules');
+            }
+          }
+          NODE
+  strict-gate:
+    name: Strict security gate (intentional failing job)
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jkalala/jokalala-action@v1
+        with:
+          files: src/vulnerable
+          fail-on: high
+  code-scanning:
+    name: GitHub Code Scanning upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan and upload SARIF
+        uses: jkalala/jokalala-action@v1
+        id: scan
+        continue-on-error: true
+        with:
+          files: src/vulnerable
+          fail-on: high
+          upload-sarif: 'true'
+      - name: Verify scan results and upload intent
+        if: always()
+        shell: bash
+        env:
+          ACTUAL: ${{ steps.scan.outputs.exit-code }}
+          UPLOAD: ${{ steps.scan.outputs.upload-sarif }}
+          REPORT: ${{ steps.scan.outputs.sarif-file }}
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          if (process.env.ACTUAL !== '1' || process.env.UPLOAD !== 'true') throw new Error('Unexpected gate or upload intent');
+          const s = JSON.parse(fs.readFileSync(process.env.REPORT,'utf8'));
+          if (s.version !== '2.1.0' || s.runs.flatMap(r=>r.results||[]).length !== 3) throw new Error('Wrong report');
+          console.log('Three findings verified; confirm upload step logs and Code Scanning UI separately.');
+          NODE
