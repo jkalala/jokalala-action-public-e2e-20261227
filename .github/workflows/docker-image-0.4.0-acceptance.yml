@@ -1,0 +1,67 @@
+name: Docker GHCR consumer acceptance 0.4.0
+on:
+  push:
+    branches: [docker-image-0.4.0-acceptance]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  anonymous-pull-and-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IMAGE: ghcr.io/jkalala/jokalala-cli:0.4.0
+      DOCKER_CONFIG: ${{ runner.temp }}/jokalala-anonymous-docker-config
+      REPORTS: ${{ runner.temp }}/jokalala-docker-reports
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Anonymous Docker pull and image inspection
+        id: pull
+        shell: bash
+        run: |
+          mkdir -p "$DOCKER_CONFIG"
+          install -d -m 0777 "$REPORTS"
+          printf '{}\n' > "$DOCKER_CONFIG/config.json"
+          docker version
+          docker pull "$IMAGE"
+          docker image inspect "$IMAGE" --format 'Image ID={{.Id}} RepoDigests={{json .RepoDigests}} OS={{.Os}} Architecture={{.Architecture}} SizeBytes={{.Size}} User={{json .Config.User}} Entrypoint={{json .Config.Entrypoint}} Cmd={{json .Config.Cmd}}'
+          docker buildx imagetools inspect "$IMAGE" || echo "Manifest inspection unavailable"
+      - name: Verify version and CLI help without a network
+        if: always() && steps.pull.outcome == 'success'
+        shell: bash
+        run: |
+          version="$(docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges "$IMAGE" --version)"
+          printf 'VERSION=%s\n' "$version"
+          echo "$version" | grep -E '(^|[^0-9])0\.4\.0([^0-9]|$)'
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges "$IMAGE" --help
+      - name: Clean local scan in network-isolated Docker
+        if: always() && steps.pull.outcome == 'success'
+        shell: bash
+        run: |
+          set +e
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --mount "type=bind,source=$GITHUB_WORKSPACE/src,target=/workspace,readonly" --mount "type=bind,source=$REPORTS,target=/reports" --workdir /workspace "$IMAGE" scan --offline --fail-on high --output sarif --output-file /reports/clean.sarif -- clean
+          rc=$?
+          set -e
+          echo "CLEAN_SCAN_EXIT=$rc"
+          test "$rc" -eq 0
+          python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); r=[x for run in s["runs"] for x in run.get("results",[])]; print("CLEAN_SARIF_VERSION=",s["version"],"FINDINGS=",len(r)); assert s["version"]=="2.1.0" and len(r)==0' "$REPORTS/clean.sarif"
+      - name: Vulnerable local scan and real exit code
+        if: always() && steps.pull.outcome == 'success'
+        shell: bash
+        run: |
+          set +e
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges --mount "type=bind,source=$GITHUB_WORKSPACE/src,target=/workspace,readonly" --mount "type=bind,source=$REPORTS,target=/reports" --workdir /workspace "$IMAGE" scan --offline --fail-on high --output sarif --output-file /reports/vulnerable.sarif -- vulnerable
+          rc=$?
+          set -e
+          echo "VULNERABLE_SCAN_EXIT=$rc"
+          test "$rc" -eq 1
+          python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); r=[x for run in s["runs"] for x in run.get("results",[])]; rules=[x["ruleId"] for x in r]; print("VULNERABLE_SARIF_VERSION=",s["version"],"FINDINGS=",len(r),"RULES=",rules); assert s["version"]=="2.1.0" and len(r)==3 and rules.count("native.taint.sql")==2 and rules.count("native.taint.code")==1' "$REPORTS/vulnerable.sarif"
+      - name: Preserve test SARIF reports
+        if: always() && steps.pull.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-0.4.0-sarif
+          path: ${{ env.REPORTS }}/*.sarif
+          if-no-files-found: warn
