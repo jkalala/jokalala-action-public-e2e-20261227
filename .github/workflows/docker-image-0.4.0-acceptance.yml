@@ -11,12 +11,15 @@ jobs:
     timeout-minutes: 10
     env:
       IMAGE: ghcr.io/jkalala/jokalala-cli:0.4.0
-      DOCKER_CONFIG: ${{ runner.temp }}/jokalala-anonymous-docker-config
-      REPORTS: ${{ runner.temp }}/jokalala-docker-reports
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Prepare isolated Docker configuration and output directory
+        shell: bash
+        run: |
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/jokalala-anonymous-docker-config" >> "$GITHUB_ENV"
+          echo "REPORTS=$RUNNER_TEMP/jokalala-docker-reports" >> "$GITHUB_ENV"
       - name: Anonymous Docker pull and image inspection
         id: pull
         shell: bash
